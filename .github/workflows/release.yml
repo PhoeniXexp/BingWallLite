@@ -1,0 +1,37 @@
+name: Build and attach Windows executable
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build Windows x64
+        shell: cmd
+        run: call build.cmd
+
+      - name: Check executable
+        shell: pwsh
+        run: |
+          $help = .\bin\BingWallLite.exe --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch '--install') {
+            throw 'BingWallLite --help failed'
+          }
+
+      - name: Attach EXE to the published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$env:RELEASE_TAG" .\bin\BingWallLite.exe --repo "$env:GITHUB_REPOSITORY"
