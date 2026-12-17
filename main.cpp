@@ -148,6 +148,75 @@ void prune(const fs::path &folder, const fs::path &current)
     for (size_t i = keep - 1; i < files.size(); ++i)
         fs::remove(files[i]);
 }
+fs::path desktopImage()
+{
+    wchar_t path[32768]{};
+    require(SystemParametersInfoW(SPI_GETDESKWALLPAPER, ARRAYSIZE(path), path, 0), "read wallpaper");
+    return path;
+}
+
+void setDesktopImage(const fs::path &path)
+{
+    require(SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t *>(path.c_str()),
+                                  SPIF_UPDATEINIFILE | SPIF_SENDCHANGE), "set wallpaper");
+}
+
+bool samePath(const fs::path &a, const fs::path &b)
+{
+    return _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
+void writeState(const wchar_t *key, const wchar_t *value)
+{
+    require(WritePrivateProfileStringW(L"General", key, value, state.c_str()), "save state");
+}
+
+// Capture once per installation, never infer a previous image from Windows history.
+void captureOriginal()
+{
+    if (!readValue(state, L"Original").empty())
+        return;
+    auto current = desktopImage();
+    if (samePath(current.parent_path(), root / L"Wallpapers"))
+    {
+        writeState(L"Original", L"unknown");
+        return;
+    }
+    if (current.empty())
+    {
+        writeState(L"Original", L"empty");
+        return;
+    }
+    auto ext = current.extension().wstring();
+    if (ext.size() > 12 || ext.find_first_not_of(L".abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != wstring::npos)
+        ext.clear();
+    auto backup = root / (L"Original" + ext);
+    if (!samePath(current, backup))
+        fs::copy_file(current, backup, fs::copy_options::overwrite_existing);
+    writeState(L"Original", backup.filename().c_str());
+}
+
+void restoreOriginal()
+{
+    const auto original = readValue(state, L"Original");
+    const auto last = readValue(state, L"Applied");
+    if (!original.empty() && original != L"unknown" && !last.empty() &&
+        samePath(desktopImage(), root / L"Wallpapers" / last))
+    {
+        if (original == L"empty")
+            setDesktopImage({});
+        else
+        {
+            require(original.starts_with(L"Original") && fs::path(original).filename() == original &&
+                    fs::is_regular_file(root / original), "missing original wallpaper");
+            setDesktopImage(root / original);
+        }
+    }
+    writeState(L"Key", nullptr);
+    writeState(L"Applied", nullptr);
+    writeState(L"Original", nullptr);
+}
+
 int update(bool force, bool probe)
 {
     winrt::init_apartment();
@@ -191,11 +260,11 @@ int update(bool force, bool probe)
             return 0;
         }
         fs::create_directories(folder);
+        captureOriginal();
         save(file, bytes);
-        require(SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t *>(file.c_str()),
-                                      SPIF_UPDATEINIFILE | SPIF_SENDCHANGE),
-                "set wallpaper");
-        require(WritePrivateProfileStringW(L"General", L"Key", key.c_str(), state.c_str()), "save state");
+        setDesktopImage(file);
+        writeState(L"Applied", file.filename().c_str());
+        writeState(L"Key", key.c_str());
         prune(folder, file);
         return date >= today() ? 0 : 2;
     }
@@ -259,7 +328,7 @@ time_t tomorrow()
     t.tm_isdst = -1;
     return mktime(&t);
 }
-int broker(bool dry)
+int broker()
 {
     HANDLE lock = CreateMutexW(nullptr, FALSE, L"Local\\BingWallLite.Broker");
     if (!lock || GetLastError() == ERROR_ALREADY_EXISTS)
@@ -290,7 +359,7 @@ int broker(bool dry)
         auto now = time(nullptr);
         if (!events[5] && (pending || now >= due))
         {
-            events[5] = launch(dry ? L"--probe" : force ? L"--worker-force" : L"--worker").hProcess;
+            events[5] = launch(force ? L"--worker-force" : L"--worker").hProcess;
             deadline = GetTickCount64() + 120000;
             pending = force = false;
             lastDay = today();
@@ -311,7 +380,10 @@ int broker(bool dry)
         else if (r == 0)
         {
             if (events[5] && WaitForSingleObject(events[5], 3000) == WAIT_TIMEOUT)
+            {
                 TerminateProcess(events[5], 1);
+                WaitForSingleObject(events[5], INFINITE);
+            }
             break;
         }
         else if (r == WAIT_TIMEOUT)
@@ -347,10 +419,56 @@ int broker(bool dry)
     DestroyWindow(window);
     return 0;
 }
+static int showHelp()
+{
+    constexpr wchar_t help[] = LR"(BingWallLite.exe [команда]
+
+Без аргументов запускается --start. Если config.ini отсутствует,
+используются ru-RU, UHD, 7 снимков и повтор через 30 минут.
+
+  --help, -h, /?  Показать справку
+  --start         Запустить до выхода из Windows
+  --stop          Остановить без изменения автозагрузки
+  --restart       Перезапустить
+  --status        Код выхода 0 — работает, 3 — остановлен
+  --install       Включить автозагрузку, создать недостающий конфиг и запустить
+  --uninstall     Отключить автозагрузку, остановить и вернуть прежний фон
+  --update        Проверить наличие нового снимка
+  --force         Повторно скачать и применить снимок
+  --reload        Перечитать настройки и проверить обновления
+  --probe         Скачать и проверить preview.jpg без смены фона
+
+Настройки и данные в %LOCALAPPDATA%\BingWallLite
+)";
+    // Preserve redirected stdout before attaching to the caller's console.
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE || GetFileType(out) == FILE_TYPE_UNKNOWN)
+    {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        out = GetStdHandle(STD_OUTPUT_HANDLE);
+    }
+    DWORD mode, written;
+    if (GetConsoleMode(out, &mode))
+        return WriteConsoleW(out, help, ARRAYSIZE(help) - 1, &written, nullptr) ? 0 : 1;
+    if (GetFileType(out) != FILE_TYPE_UNKNOWN)
+    {
+        auto bytes = winrt::to_string(help);
+        return WriteFile(out, bytes.data(), DWORD(bytes.size()), &written, nullptr) && written == bytes.size() ? 0 : 1;
+    }
+    return MessageBoxW(nullptr, help, L"BingWallLite", MB_OK | MB_ICONINFORMATION) ? 0 : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     try
     {
+        int n;
+        auto args = CommandLineToArgvW(GetCommandLineW(), &n);
+        wstring a = n > 1 ? args[1] : L"--start";
+        LocalFree(args);
+        if (a == L"--help" || a == L"-h" || a == L"/?")
+            return showHelp();
+
         wchar_t buf[32768];
         require(GetModuleFileNameW(nullptr, buf, 32768) != 0, "path");
         exe = buf;
@@ -359,10 +477,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         fs::create_directories(root);
         ini = root / L"config.ini";
         state = root / L"state.ini";
-        int n;
-        auto args = CommandLineToArgvW(GetCommandLineW(), &n);
-        wstring a = n > 1 ? args[1] : L"--start";
-        LocalFree(args);
         config();
         if (a == L"--worker" || a == L"--worker-force" || a == L"--probe")
         {
@@ -379,8 +493,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             CloseHandle(launch(L"--start").hProcess);
             return 0;
         }
-        if (a == L"--start" || a == L"--test-broker")
-            return broker(a == L"--test-broker");
+        if (a == L"--start")
+            return broker();
         if (a == L"--uninstall")
             autorun(false);
         int i = a == L"--update" ? 1 : a == L"--force" ? 2 : a == L"--reload" ? 3 : 0;
@@ -394,19 +508,24 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             SetEvent(event);
             CloseHandle(event);
         }
-        if (a == L"--restart")
+        if (a == L"--restart" || a == L"--uninstall")
         {
             for (int j = 0; j < 100; j++)
             {
                 HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\BingWallLite.Broker");
                 if (!h)
-                    return broker(false);
+                {
+                    if (a == L"--restart")
+                        return broker();
+                    restoreOriginal();
+                    return 0;
+                }
                 CloseHandle(h);
                 Sleep(50);
             }
             return 1;
         }
-        return event || a == L"--uninstall" ? 0 : 3;
+        return event ? 0 : 3;
     }
     catch (const winrt::hresult_error &e)
     {
